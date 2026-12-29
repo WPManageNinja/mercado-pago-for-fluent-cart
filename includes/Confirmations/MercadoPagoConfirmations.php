@@ -53,7 +53,7 @@ class MercadoPagoConfirmations
 
         $paymentStatus = Arr::get($payment, 'status');
 
-        if ($paymentStatus === 'approved' || $paymentStatus === 'authorized') {
+        if ($this->isPaidStatus($payment)) {
             $billingInfo = [
                 'type'                => Arr::get($payment, 'payment_type_id', 'card'),
                 'last4'               => Arr::get($payment, 'card.last_four_digits'),
@@ -79,7 +79,7 @@ class MercadoPagoConfirmations
             );
         }
 
-        if ($paymentStatus === 'pending') {
+        if ($paymentStatus === 'pending' || $paymentStatus === 'authorized') {
             wp_send_json([
                 'status'  => 'pending',
                 'redirect_url' => $transactionModel->getReceiptPageUrl(),
@@ -88,6 +88,14 @@ class MercadoPagoConfirmations
         }
 
         $this->confirmationFailed(400);
+    }
+
+    /**
+     * Only a captured payment is paid: 'authorized' still waits for capture.
+     */
+    public function isPaidStatus($payment)
+    {
+        return Arr::get($payment, 'status') === 'approved';
     }
 
     /**
