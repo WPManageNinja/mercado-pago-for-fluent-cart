@@ -9,7 +9,6 @@ use FluentCart\Framework\Support\Arr;
 use FluentCart\App\Helpers\CartHelper;
 use FluentCart\App\Helpers\CartCheckoutHelper;
 use FluentCart\Api\CurrencySettings;
-use FluentCart\App\Hooks\Cart\WebCheckoutHandler;
 use FluentCart\App\Services\Payments\PaymentInstance;
 use FluentCart\App\Modules\PaymentMethods\Core\AbstractPaymentGateway;
 use FluentCart\App\Services\PluginInstaller\PaymentAddonManager;
@@ -119,15 +118,14 @@ class MercadoPagoGateway extends AbstractPaymentGateway
         }
 
         $cart = CartHelper::getCart();
-        $checkOutHelper = CartCheckoutHelper::make();
-        $shippingChargeData = (new WebCheckoutHandler())->getShippingChargeData($cart);
-        $shippingCharge = Arr::get($shippingChargeData, 'charge');
-        $totalPrice = $checkOutHelper->getItemsAmountTotal(false) + $shippingCharge;
-
-        $tax = $checkOutHelper->getCart()->checkout_data['tax_data'] ?? [];
-        if (Arr::get($tax, 'tax_behavior', 0) == 1) {
-            $totalPrice = $totalPrice + Arr::get($tax, 'tax_total', 0) + Arr::get($tax, 'shipping_tax', 0);
+        if (!$cart) {
+            wp_send_json([
+                'status' => 'failed',
+                'message' => __('Your cart could not be found. Please reload the page.', 'mercado-pago-for-fluent-cart')
+            ], 422);
         }
+
+        $checkOutHelper = CartCheckoutHelper::make();
 
         $items = $checkOutHelper->getItems();
         $hasSubscription = $this->validateSubscriptions($items);
@@ -136,12 +134,7 @@ class MercadoPagoGateway extends AbstractPaymentGateway
         $paymentArgs['locale'] = MercadoPagoHelper::determineLocale(CurrencySettings::get('currency'));
         // $paymentArgs['boleto_payment_enabled'] = $this->settings->get('boleto_payment_enabled') == 'yes';
 
-        $paymentDetails = [
-            'mode' => 'payment',
-            'amount' => MercadoPagoHelper::formatAmount($totalPrice, CurrencySettings::get('currency')),
-            'currency' => strtoupper(CurrencySettings::get('currency')),
-            'payer_email' => $cart->customer->email ?? ''
-        ];
+        $paymentDetails = $this->getPaymentIntent($cart);
 
 
         // wallet support is disabled for now
@@ -159,6 +152,19 @@ class MercadoPagoGateway extends AbstractPaymentGateway
             'intent' => $paymentDetails,
         ], 200);
 
+    }
+
+    /**
+     * The payment form must show what the processor charges: the cart total with fees, shipping and tax.
+     */
+    public function getPaymentIntent($cart)
+    {
+        return [
+            'mode' => 'payment',
+            'amount' => MercadoPagoHelper::formatAmount($cart->getEstimatedTotal(), CurrencySettings::get('currency')),
+            'currency' => strtoupper(CurrencySettings::get('currency')),
+            'payer_email' => $cart->customer->email ?? ''
+        ];
     }
 
     public function createPreference($cartItems, $shippingCharge = 0, $tax = 0)
