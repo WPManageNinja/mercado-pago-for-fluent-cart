@@ -50,7 +50,7 @@ class MercadoPagoProcessor
         $payerInfo = MercadoPagoHelper::formatPayerInfo($fcCustomer, $order->billing_address, $mpFormData);
 
         $paymentData = [
-            'transaction_amount' => Arr::get($mpFormData, 'transaction_amount', 0),
+            'transaction_amount' => $amount,
             'token' => Arr::get($mpFormData, 'token', ''),
             'description' => __('Fct Order #', 'mercado-pago-for-fluent-cart') . $order->uuid,
             'installments' => Arr::get($mpFormData, 'installments', 1),
