@@ -2,6 +2,7 @@
 
 namespace MercadoPagoFluentCart\Confirmations;
 
+use FluentCart\App\Helpers\Helper;
 use FluentCart\App\Helpers\Status;
 use FluentCart\App\Helpers\StatusHelper;
 use FluentCart\App\Models\Order;
@@ -41,31 +42,18 @@ class MercadoPagoConfirmations
         $paymentId = isset($_REQUEST['payment_id']) ? sanitize_text_field(wp_unslash($_REQUEST['payment_id'])) : '';
         $transactionHash = isset($_REQUEST['transaction_hash']) ? sanitize_text_field(wp_unslash($_REQUEST['transaction_hash'])) : '';
 
-        if (empty($paymentId) || empty($transactionHash)) {
-           $this->confirmationFailed(400);
+        $verified = $this->verifyConfirmation($paymentId, $transactionHash);
+
+        if (is_wp_error($verified)) {
+            $this->confirmationFailed(Arr::get((array) $verified->get_error_data(), 'status', 400));
         }
 
-        $transactionModel = OrderTransaction::query()
-            ->where('uuid', $transactionHash)
-            ->where('payment_method', 'mercado_pago')
-            ->first();
-
-        
-        if (!$transactionModel || ($transactionModel->vendor_charge_id && $transactionModel->vendor_charge_id !== $paymentId)) {
-            $this->confirmationFailed(404);
-        }
-
-        // Get payment details from Mercado Pago
-        $payment = \MercadoPagoFluentCart\API\MercadoPagoAPI::getMercadoPagoObject('v1/payments/' . $paymentId);
-
-
-        if (is_wp_error($payment)) {
-           $this->confirmationFailed(400);
-        }
+        $transactionModel = $verified['transaction'];
+        $payment = $verified['payment'];
 
         $paymentStatus = Arr::get($payment, 'status');
 
-        if ($paymentStatus === 'approved' || $paymentStatus === 'authorized') {
+        if ($this->isPaidStatus($payment)) {
             $billingInfo = [
                 'type'                => Arr::get($payment, 'payment_type_id', 'card'),
                 'last4'               => Arr::get($payment, 'card.last_four_digits'),
@@ -91,7 +79,7 @@ class MercadoPagoConfirmations
             );
         }
 
-        if ($paymentStatus === 'pending') {
+        if ($paymentStatus === 'pending' || $paymentStatus === 'authorized') {
             wp_send_json([
                 'status'  => 'pending',
                 'redirect_url' => $transactionModel->getReceiptPageUrl(),
@@ -100,6 +88,64 @@ class MercadoPagoConfirmations
         }
 
         $this->confirmationFailed(400);
+    }
+
+    /**
+     * Only a captured payment is paid: 'authorized' still waits for capture.
+     */
+    public function isPaidStatus($payment)
+    {
+        return Arr::get($payment, 'status') === 'approved';
+    }
+
+    /**
+     * The payment must belong to this transaction: the guest nonce is shared by every
+     * visitor, so a payment id from another order would otherwise mark this one paid.
+     *
+     * @return array|\WP_Error ['transaction' => OrderTransaction, 'payment' => array]
+     */
+    public function verifyConfirmation($paymentId, $transactionHash)
+    {
+        $paymentId = (string) $paymentId;
+
+        if (!ctype_digit($paymentId) || empty($transactionHash)) {
+            return new \WP_Error('invalid_request', __('Invalid payment confirmation request.', 'mercado-pago-for-fluent-cart'), ['status' => 400]);
+        }
+
+        $transactionModel = OrderTransaction::query()
+            ->where('uuid', $transactionHash)
+            ->where('payment_method', 'mercado_pago')
+            ->first();
+
+        if (!$transactionModel || ($transactionModel->vendor_charge_id && (string) $transactionModel->vendor_charge_id !== $paymentId)) {
+            return new \WP_Error('not_found', __('Payment not found for this order.', 'mercado-pago-for-fluent-cart'), ['status' => 404]);
+        }
+
+        $usedByAnotherCharge = OrderTransaction::query()
+            ->where('vendor_charge_id', $paymentId)
+            ->where('payment_method', 'mercado_pago')
+            ->where('transaction_type', Status::TRANSACTION_TYPE_CHARGE)
+            ->where('id', '!=', $transactionModel->id)
+            ->exists();
+
+        if ($usedByAnotherCharge) {
+            return new \WP_Error('not_found', __('Payment not found for this order.', 'mercado-pago-for-fluent-cart'), ['status' => 404]);
+        }
+
+        $payment = MercadoPagoAPI::getMercadoPagoObject('v1/payments/' . $paymentId);
+
+        if (is_wp_error($payment)) {
+            return new \WP_Error('remote_error', $payment->get_error_message(), ['status' => 400]);
+        }
+
+        if ((string) Arr::get($payment, 'external_reference') !== (string) $transactionModel->uuid) {
+            return new \WP_Error('not_found', __('Payment not found for this order.', 'mercado-pago-for-fluent-cart'), ['status' => 404]);
+        }
+
+        return [
+            'transaction' => $transactionModel,
+            'payment'     => $payment,
+        ];
     }
 
     public function confirmPaymentSuccessByCharge(OrderTransaction $transactionModel, $args = [])
@@ -119,7 +165,7 @@ class MercadoPagoConfirmations
             return;
         }
 
-        $amount = Arr::get($transactionData, 'transaction_amount', 0) * 100;
+        $amount = Helper::toCent(Arr::get($transactionData, 'transaction_amount', 0));
         $currency = strtoupper((string) Arr::get($transactionData, 'currency_id'));
 
         if ($currency && $currency !== strtoupper((string) $order->currency)) {
