@@ -88,6 +88,7 @@ class MercadoPagoGateway extends AbstractPaymentGateway
         });
 
         add_filter('fluent_cart/order/can_auto_cancel', [$this, 'confirmAutoCancel'], 10, 2);
+        add_filter('fluent_cart/order/can_auto_cancel', [$this, 'keepSwitchedOrder'], 999, 2);
 
         // Transactions older than this may have used a mode that was never saved.
         if (!get_option(MercadoPagoHelper::MODES_SINCE_OPTION)) {
@@ -129,6 +130,31 @@ class MercadoPagoGateway extends AbstractPaymentGateway
         return true;
     }
 
+    /**
+     * A switch to another gateway keeps the transaction row, so a boleto or PIX code from before it can
+     * still be paid, and the new gateway knows nothing about it.
+     *
+     * @param bool $canCancel
+     * @param array $args ['order' => Order, 'transactions' => OrderTransaction[]]
+     * @return bool
+     */
+    public function keepSwitchedOrder($canCancel, $args)
+    {
+        $order = Arr::get($args, 'order');
+
+        if (!$order || $order->payment_method === $this->methodSlug) {
+            return $canCancel;
+        }
+
+        foreach (Arr::get($args, 'transactions', []) as $transaction) {
+            if (Arr::get((array) $transaction->meta, MercadoPagoHelper::MODES_META_KEY)) {
+                return false;
+            }
+        }
+
+        return $canCancel;
+    }
+
     private function isPaymentClosed(OrderTransaction $transaction): bool
     {
         if ($transaction->payment_method !== $this->methodSlug || !$transaction->uuid) {
@@ -159,7 +185,7 @@ class MercadoPagoGateway extends AbstractPaymentGateway
         foreach (['test', 'live'] as $mode) {
             if ($mode !== $transaction->payment_mode && !$this->settings->get($mode . '_access_token')) {
                 // Without its keys a mode can't be searched, so skip it only when no payment was sent in it.
-                if (!$modesSince || $createdAt < $modesSince || in_array($mode, $usedModes, true)) {
+                if (!$modesSince || $createdAt <= $modesSince || in_array($mode, $usedModes, true)) {
                     return false;
                 }
                 continue;

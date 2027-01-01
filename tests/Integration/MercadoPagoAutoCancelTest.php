@@ -42,12 +42,13 @@ class MercadoPagoAutoCancelTest extends WPTestCase
      */
     public function test_a_mode_without_keys_is_skipped_only_when_it_was_not_used(?int $trackedDaysAgo, array $modes, string $testToken, bool $expected, int $searches): void
     {
+        $now = time();
         delete_option(MercadoPagoHelper::MODES_SINCE_OPTION);
         if ($trackedDaysAgo !== null) {
-            update_option(MercadoPagoHelper::MODES_SINCE_OPTION, time() - $trackedDaysAgo * DAY_IN_SECONDS);
+            update_option(MercadoPagoHelper::MODES_SINCE_OPTION, $now - $trackedDaysAgo * DAY_IN_SECONDS);
         }
 
-        $transaction = $this->createTransaction(time() - 3 * DAY_IN_SECONDS);
+        $transaction = $this->createTransaction($now - 3 * DAY_IN_SECONDS);
         foreach ($modes as $mode) {
             MercadoPagoHelper::savePaymentMode($transaction, $mode);
         }
@@ -71,7 +72,41 @@ class MercadoPagoAutoCancelTest extends WPTestCase
             'sent in test, test keys removed'  => [4, ['live', 'test'], '', false, 0],
             'sent in test, test keys present'  => [4, ['live', 'test'], 'APP_USR-test', true, 2],
             'placed before the tracking'       => [1, [], '', false, 0],
+            'placed as the tracking started'   => [3, [], '', false, 0],
             'tracking not started'             => [null, [], '', false, 0],
+        ];
+    }
+
+    /**
+     * @dataProvider switchedOrders
+     */
+    public function test_an_order_switched_to_another_gateway_is_kept_when_a_payment_was_sent(array $modes, string $method, bool $expected): void
+    {
+        $transaction = $this->createTransaction(time() - 3 * DAY_IN_SECONDS);
+        foreach ($modes as $mode) {
+            MercadoPagoHelper::savePaymentMode($transaction, $mode);
+        }
+        $transaction->order->update(['payment_method' => $method]);
+        $transaction->update(['payment_method' => $method, 'vendor_charge_id' => 'pi_123']);
+
+        remove_all_filters('fluent_cart/order/can_auto_cancel');
+        (new MercadoPagoGateway())->boot();
+        add_filter('fluent_cart/order/can_auto_cancel', function ($canCancel, $args) {
+            return $args['order']->payment_method === 'stripe' ? true : $canCancel;
+        }, 20, 2);
+
+        $this->assertSame($expected, apply_filters('fluent_cart/order/can_auto_cancel', false, [
+            'order'        => $transaction->order->fresh(),
+            'transactions' => [$transaction->fresh()],
+        ]));
+    }
+
+    public function switchedOrders(): array
+    {
+        return [
+            'a payment was sent'               => [['live'], 'stripe', false],
+            'no payment was sent'              => [[], 'stripe', true],
+            'no gateway confirms the cancel'   => [[], 'other', false],
         ];
     }
 
