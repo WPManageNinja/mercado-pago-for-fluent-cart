@@ -88,6 +88,11 @@ class MercadoPagoGateway extends AbstractPaymentGateway
         });
 
         add_filter('fluent_cart/order/can_auto_cancel', [$this, 'confirmAutoCancel'], 10, 2);
+
+        // Transactions older than this may have used a mode that was never saved.
+        if (!get_option(MercadoPagoHelper::MODES_SINCE_OPTION)) {
+            add_option(MercadoPagoHelper::MODES_SINCE_OPTION, time());
+        }
     }
 
     /**
@@ -148,9 +153,15 @@ class MercadoPagoGateway extends AbstractPaymentGateway
 
         // Payments are created in the store's mode at that time, which a retry or a payment link can leave
         // different from the mode saved on the transaction.
+        $modesSince = (int) get_option(MercadoPagoHelper::MODES_SINCE_OPTION);
+        $usedModes = (array) Arr::get((array) $transaction->meta, MercadoPagoHelper::MODES_META_KEY, []);
         $paymentIds = [];
         foreach (['test', 'live'] as $mode) {
             if ($mode !== $transaction->payment_mode && !$this->settings->get($mode . '_access_token')) {
+                // Without its keys a mode can't be searched, so skip it only when no payment was sent in it.
+                if (!$modesSince || $createdAt < $modesSince || in_array($mode, $usedModes, true)) {
+                    return false;
+                }
                 continue;
             }
 
