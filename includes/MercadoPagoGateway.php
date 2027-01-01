@@ -9,6 +9,8 @@ use FluentCart\Framework\Support\Arr;
 use FluentCart\App\Helpers\CartHelper;
 use FluentCart\App\Helpers\CartCheckoutHelper;
 use FluentCart\Api\CurrencySettings;
+use FluentCart\App\Models\OrderTransaction;
+use FluentCart\App\Models\Subscription;
 use FluentCart\App\Services\Payments\PaymentInstance;
 use FluentCart\App\Modules\PaymentMethods\Core\AbstractPaymentGateway;
 use FluentCart\App\Services\PluginInstaller\PaymentAddonManager;
@@ -85,6 +87,124 @@ class MercadoPagoGateway extends AbstractPaymentGateway
             return $methods;
         });
 
+        add_filter('fluent_cart/order/can_auto_cancel', [$this, 'confirmAutoCancel'], 10, 2);
+    }
+
+    /**
+     * Allow auto-cancel only when Mercado Pago shows that no payment of the order was, or may still be, paid.
+     *
+     * @param bool $canCancel
+     * @param array $args ['order' => Order, 'transactions' => OrderTransaction[]]
+     * @return bool
+     */
+    public function confirmAutoCancel($canCancel, $args)
+    {
+        $order = Arr::get($args, 'order');
+
+        if (!$order || $order->payment_method !== $this->methodSlug) {
+            return $canCancel;
+        }
+
+        $hasRemoteSubscription = Subscription::query()
+            ->where('parent_order_id', $order->id)
+            ->whereNotNull('vendor_subscription_id')
+            ->where('vendor_subscription_id', '!=', '')
+            ->exists();
+
+        if ($hasRemoteSubscription) {
+            return false;
+        }
+
+        foreach (Arr::get($args, 'transactions', []) as $transaction) {
+            if (!$this->isPaymentClosed($transaction)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function isPaymentClosed(OrderTransaction $transaction): bool
+    {
+        if ($transaction->payment_method !== $this->methodSlug || !$transaction->uuid) {
+            return false;
+        }
+
+        // getAccessToken() treats any unknown mode as live.
+        if (!in_array($transaction->payment_mode, ['test', 'live'], true)) {
+            return false;
+        }
+
+        $createdAt = strtotime($transaction->created_at . ' UTC');
+        if (!$createdAt) {
+            return false;
+        }
+
+        // The search defaults to the last 3 months and refuses a range of 365 days or more.
+        $days = (int) floor((time() - $createdAt) / DAY_IN_SECONDS) + 1;
+        if ($days < 1 || $days >= 365) {
+            return false;
+        }
+
+        // Payments are created in the store's mode at that time, which a retry or a payment link can leave
+        // different from the mode saved on the transaction.
+        $paymentIds = [];
+        foreach (['test', 'live'] as $mode) {
+            if ($mode !== $transaction->payment_mode && !$this->settings->get($mode . '_access_token')) {
+                continue;
+            }
+
+            $closedIds = $this->getClosedPaymentIds($transaction->uuid, $days, $mode);
+            if ($closedIds === null) {
+                return false;
+            }
+
+            $paymentIds = array_merge($paymentIds, $closedIds);
+        }
+
+        return !$transaction->vendor_charge_id || in_array((string) $transaction->vendor_charge_id, $paymentIds, true);
+    }
+
+    /**
+     * @return string[]|null Ids of the payments found, null when one is not closed or the search is not conclusive.
+     */
+    private function getClosedPaymentIds(string $uuid, int $days, string $mode): ?array
+    {
+        $response = MercadoPagoAPI::getMercadoPagoObject('v1/payments/search', [
+            'external_reference' => $uuid,
+            'range'              => 'date_created',
+            'begin_date'         => 'NOW-' . $days . 'DAYS',
+            'end_date'           => 'NOW',
+            'sort'               => 'date_created',
+            'criteria'           => 'desc',
+        ], (string) $this->settings->getAccessToken($mode));
+
+        if (is_wp_error($response) || !is_array($response)) {
+            return null;
+        }
+
+        $payments = Arr::get($response, 'results');
+        $total = Arr::get($response, 'paging.total');
+
+        // A total above the results read means another page may hold a paid payment.
+        if (!is_array($payments) || !is_numeric($total) || (int) $total !== count($payments)) {
+            return null;
+        }
+
+        $paymentIds = [];
+        foreach ($payments as $payment) {
+            if (Arr::get($payment, 'external_reference') !== $uuid) {
+                return null;
+            }
+
+            if (!in_array(Arr::get($payment, 'status'), ['rejected', 'cancelled', 'expired'], true)) {
+                return null;
+            }
+
+            $paymentIds[] = (string) Arr::get($payment, 'id');
+        }
+
+        return $paymentIds;
     }
 
     public function makePaymentFromPaymentInstance(PaymentInstance $paymentInstance)
