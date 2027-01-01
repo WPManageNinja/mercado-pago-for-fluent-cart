@@ -15,7 +15,38 @@ if (!defined('ABSPATH')) {
 
 class MercadoPagoHelper
 {
-    
+    const MODES_META_KEY = 'mercado_pago_modes';
+    const MODES_SINCE_OPTION = 'mercado_pago_fct_modes_since';
+
+    /**
+     * Keep every mode a payment of this transaction was sent in. A retry can use another mode than the
+     * one saved on the transaction.
+     */
+    public static function savePaymentMode(OrderTransaction $transaction, $mode)
+    {
+        // getAccessToken() treats any unknown mode as live.
+        $mode = $mode === 'test' ? 'test' : 'live';
+
+        // A webhook may have updated this row since it was loaded, so append to the locked, current meta.
+        OrderTransaction::query()->getConnection()->transaction(function () use ($transaction, $mode) {
+            $current = OrderTransaction::query()->where('id', $transaction->id)->lockForUpdate()->first();
+            if (!$current) {
+                return;
+            }
+
+            $meta = (array) $current->meta;
+            $modes = (array) Arr::get($meta, self::MODES_META_KEY, []);
+            if (!in_array($mode, $modes, true)) {
+                $modes[] = $mode;
+                $meta[self::MODES_META_KEY] = $modes;
+                $current->update(['meta' => $meta]);
+            }
+
+            $transaction->meta = $meta;
+            $transaction->syncOriginalAttribute('meta');
+        });
+    }
+
     public static function checkCurrencySupport($currency = '')
     {
         $supportedCurrencies = self::getSupportedCurrencies();

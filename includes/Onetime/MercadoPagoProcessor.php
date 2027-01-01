@@ -117,6 +117,8 @@ class MercadoPagoProcessor
         });
 
 
+        MercadoPagoHelper::savePaymentMode($transaction, (new MercadoPagoSettingsBase())->getMode());
+
         $result = MercadoPagoAPI::createMercadoPagoObject('v1/payments', $paymentData);
 
         
